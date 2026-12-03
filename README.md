@@ -31,6 +31,13 @@ python3 scan.py --merge-only
 
 あわせて、入っているパッケージの一覧（`dpkg-query` / `brew list --versions`）を保存します。脆弱性が出たときに、別の PC からでも照合できるようにするためです。
 
+どの環境（Windows ネイティブを含む）でも、暗号まわりの次の項目も記録します。将来 RSA や楕円曲線暗号が破られたときに、どの PC の何を替えればよいかを分かるようにするためです。
+
+- `~/.ssh/*.pub` の SSH 鍵の種類とビット数（公開鍵だけを見ます。コメントや指紋は記録しません）
+- OpenSSH と OpenSSL のバージョン
+- SSH が対応している、量子コンピュータに耐える方式を組み合わせた鍵交換（`ssh -Q kex` の `mlkem*` / `sntrup*`）
+- 各プロジェクトの git リモートのプロトコル（ssh / https など）とホスト。URL そのもの（リポジトリ名や、URL に入ったトークン）は記録しません。PC ごとの `index.md` の `Remote` 列と、`data/index.md` の「暗号」の表（プロトコルごとのプロジェクト数）に出ます
+
 点検は読み取り専用のコマンドだけで行い、更新のダウンロードやインストールはしません。Windows Update の確認には数十秒かかることがあります。
 
 ```bash
@@ -51,8 +58,8 @@ data/
       meta.json       # スキャン日時・プロジェクト数
       entries.json    # マージ用機械可読データ
       index.md        # この PC のみのプロジェクト一覧
-      env.json        # OS の更新状況（機械可読）
-      env.md          # OS の更新状況（人が読む用）
+      env.json        # OS の更新状況・暗号まわり（機械可読）
+      env.md          # OS の更新状況・暗号まわり（人が読む用）
       packages.txt    # 入っているパッケージの一覧
       projects/
         {project-key}/

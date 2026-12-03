@@ -67,7 +67,7 @@ cd ..
 2. `data/pc-data/{hostname}/index.md` — 特定 PC のみの一覧（`{hostname}` は環境名。ふつうはホスト名だが、`config/host.conf` の `HOST_NAME` で別の名前にした環境もある）
 3. `data/pc-data/{hostname}/projects/{key}/README.md` — 個別プロジェクトの詳細
 4. `data/pc-data/{hostname}/projects/{key}/tree.txt` — ディレクトリ構成
-5. `data/pc-data/{hostname}/env.md` — その PC の OS の更新状況（`env.json` は機械で読む用）
+5. `data/pc-data/{hostname}/env.md` — その PC の OS の更新状況と暗号まわり（SSH 鍵の種類・OpenSSH / OpenSSL のバージョン）（`env.json` は機械で読む用）
 6. `data/pc-data/{hostname}/packages.txt` — その PC に入っているパッケージの一覧（apt / Homebrew）
 
 `Description` 列は、`pmo/README.md` の「目的」の節を優先して取る（プロジェクトのコンセプトは pmo 側にある）。
@@ -112,6 +112,7 @@ python3 scan.py --merge-only  # スキャンなし、index.md だけ再生成（
 `scan.py` はプロジェクトのスキャンと一緒に、その PC の OS の更新状況を点検して記録する（Ubuntu の apt / WSL から見た Windows Update / macOS のソフトウェアアップデート）。
 
 - **スキャンのたびに、`data/index.md` の「PC環境」を全 PC 分報告する。** 良し悪しの判断基準は設けず、最終更新日と更新待ちの件数をそのまま伝える
+- 暗号まわり（`data/index.md` の「暗号」の表: SSH 鍵の種類、OpenSSH / OpenSSL のバージョン、SSH の量子耐性の鍵交換、git リモートのプロトコルごとのプロジェクト数。プロジェクトごとのプロトコルは各 PC の `index.md` の `Remote` 列）も、「PC環境」と一緒に全 PC 分報告する。量子コンピュータへの備えなどの相談を受けたら、まずこの表を見る
 - 他 PC の記録は「その PC で最後に点検した時点」の情報であることを添える。apt の更新待ちは、最後に `apt update` した時点の情報
 - 脆弱性の相談を受けたら、まず各 PC の `packages.txt` / `env.md` で照合する。記録にないものは、このPCで読み取り専用のコマンドで確認する（他 PC の分は、その PC での確認方法を伝える）
 - 点検項目を増やすとき（OS 以外のツールなど）は、ユーザーと相談してから追加する

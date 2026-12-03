@@ -159,6 +159,56 @@ def get_last_activity(project_path: Path) -> str:
         return ""
 
 
+def remote_protocol(url: str) -> tuple[str, str]:
+    """リモート URL の (プロトコル, ホスト)。URL に入ったユーザー名やトークンは捨てる。"""
+    m = re.match(r"([a-z][a-z0-9+.-]*)://(?:[^@/]*@)?([^/:]*)", url, re.I)
+    if m:
+        scheme = m.group(1).lower()
+        scheme = {"git+ssh": "ssh", "ssh+git": "ssh", "file": "local"}.get(scheme, scheme)
+        return scheme, m.group(2) or "-"
+    # scp 形式（git@github.com:user/repo.git）。C:\... のような Windows のパスは除く
+    m = re.match(r"(?:[^@/]+@)?([^/:]{2,}):", url)
+    if m:
+        return "ssh", m.group(1)
+    return "local", "-"
+
+
+def get_git_remotes(project_path: Path) -> list[dict]:
+    """git のリモートのプロトコルとホスト。URL そのもの（リポジトリ名・トークン）は記録しない。"""
+    result = subprocess.run(["git", "remote", "-v"], cwd=project_path,
+                            capture_output=True, text=True, errors="replace")
+    if result.returncode != 0:
+        return []
+    remotes = {}
+    for line in result.stdout.splitlines():
+        parts = line.split()
+        if len(parts) >= 3 and parts[2] == "(fetch)":
+            protocol, host = remote_protocol(parts[1])
+            remotes[parts[0]] = {"name": parts[0], "protocol": protocol, "host": host}
+    return list(remotes.values())
+
+
+def fmt_remotes(remotes: list | None) -> str:
+    if remotes is None:
+        return "未点検"
+    return ", ".join(f"{r['name']}: {r['protocol']}" for r in remotes) or "-"
+
+
+REMOTE_ORDER = ["ssh", "https", "http", "git", "local", "なし"]
+
+
+def remote_counts(entries: list[dict]) -> str | None:
+    """プロトコルごとのプロジェクト数（例: ssh 3 / https 40 / なし 10）。記録がなければ None。"""
+    if not entries or any("remotes" not in e for e in entries):
+        return None
+    counts: dict[str, int] = defaultdict(int)
+    for e in entries:
+        for proto in {r["protocol"] for r in e["remotes"]} or {"なし"}:
+            counts[proto] += 1
+    keys = sorted(counts, key=lambda k: (REMOTE_ORDER.index(k) if k in REMOTE_ORDER else 99, k))
+    return " / ".join(f"{k} {counts[k]}" for k in keys)
+
+
 def main_readme(project_path: Path) -> Path:
     """プロジェクトを代表する README。ルートに無ければ pmo/README.md（pmo/ だけを持つプロジェクト）。"""
     root_readme = project_path / "README.md"
@@ -444,8 +494,66 @@ def collect_packages() -> str:
     return run_cmd(["dpkg-query", "-W", "-f=${Package} ${Version}\n"], timeout=60) or ""
 
 
+# 量子コンピュータに耐える方式を組み合わせた SSH の鍵交換（ssh -Q kex に出る名前）
+PQ_KEX_PREFIXES = ("mlkem", "sntrup")
+
+
+def run_cmd_all(args: list[str], timeout: int = 30) -> str | None:
+    """標準出力と標準エラーをあわせた出力（ssh -V は標準エラーに出す）。失敗は None。"""
+    try:
+        result = subprocess.run(args, capture_output=True, text=True, timeout=timeout,
+                                errors="replace")
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+    out = (result.stdout + result.stderr).strip()
+    return out if result.returncode == 0 and out else None
+
+
+def ssh_key_info(pub: Path) -> dict:
+    """公開鍵の種類とビット数。コメント（メールアドレスなど）と指紋は記録しない。"""
+    out = run_cmd(["ssh-keygen", "-lf", str(pub)])
+    # 出力: "256 SHA256:... comment (ED25519)"
+    m = re.match(r"(\d+)\s+\S+.*\(([^)]+)\)\s*$", out.strip()) if out else None
+    if m:
+        return {"file": pub.name, "type": m.group(2), "bits": int(m.group(1))}
+    try:
+        first = pub.read_text(errors="replace").split()[:1]
+    except OSError:
+        first = []
+    return {"file": pub.name, "type": first[0] if first else UNKNOWN, "bits": None}
+
+
+def collect_crypto() -> dict:
+    """SSH 鍵の種類と、OpenSSH / OpenSSL のバージョン。鍵の中身は読まない（公開鍵だけ）。"""
+    ssh_dir = Path.home() / ".ssh"
+    keys = [ssh_key_info(p) for p in sorted(ssh_dir.glob("*.pub"))] if ssh_dir.is_dir() else []
+    kex = run_cmd(["ssh", "-Q", "kex"])
+    return {
+        "openssh": (run_cmd_all(["ssh", "-V"]) or UNKNOWN).splitlines()[0],
+        "openssl": (run_cmd(["openssl", "version"]) or UNKNOWN).strip(),
+        "pq_kex": ([k for k in kex.split() if k.startswith(PQ_KEX_PREFIXES)]
+                   if kex is not None else None),
+        "ssh_keys": keys,
+    }
+
+
+def fmt_ssh_keys(keys: list) -> str:
+    if not keys:
+        return "なし"
+    return ", ".join(f"{k['file']} ({k['type']}{' ' + str(k['bits']) if k['bits'] else ''})"
+                     for k in keys)
+
+
+def fmt_pq_kex(kex: list | None) -> str:
+    if kex is None:
+        return UNKNOWN
+    return ", ".join(kex) or "なし"
+
+
 def collect_env() -> dict:
     env: dict = {"checked_at": datetime.now().astimezone().isoformat()}
+    with timed("SSH 鍵・暗号ライブラリの確認"):
+        env["crypto"] = collect_crypto()
     if sys.platform == "darwin":
         with timed("macOS のソフトウェアアップデートの確認"):
             env["macos"] = collect_macos()
@@ -503,6 +611,14 @@ def write_env(env: dict, packages: str, pc_root: Path, hostname: str):
     if "macos" in env:
         lines += ["", "## macOS", "", "- 未適用の更新:"]
         lines += [f"  - {t}" for t in env["macos"]["pending_titles"]] or ["  - なし"]
+    if "crypto" in env:
+        x = env["crypto"]
+        lines += ["", "## 暗号（SSH 鍵・OpenSSH / OpenSSL）", "",
+                  f"- OpenSSH: {x['openssh']}", f"- OpenSSL: {x['openssl']}",
+                  f"- SSH の量子耐性の鍵交換（対応しているもの）: {fmt_pq_kex(x['pq_kex'])}",
+                  "- SSH 鍵（`~/.ssh/*.pub`）:"]
+        lines += [f"  - {k['file']}: {k['type']}" + (f" {k['bits']} bit" if k["bits"] else "")
+                  for k in x["ssh_keys"]] or ["  - なし"]
     lines += ["", "パッケージの一覧: `packages.txt`", ""]
     write_text(pc_root / "env.md", "\n".join(lines))
 
@@ -528,6 +644,7 @@ def write_project_data(project_path: Path, key: str, pc_root: Path, dev_root: Pa
     description = project_description(project_path)
     return {"key": key, "path": rel, "has_pmo": has_pmo,
             "last_activity": get_last_activity(project_path),
+            "remotes": get_git_remotes(project_path),
             "description": description}
 
 
@@ -550,14 +667,14 @@ def write_pc_index(entries: list[dict], pc_root: Path, hostname: str):
     now = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
     rows = "\n".join(
         f"| {e['key']} | {e['path']} | {'YES' if e['has_pmo'] else ''} |"
-        f" {e.get('last_activity') or '-'} | {e['description']} |"
+        f" {e.get('last_activity') or '-'} | {fmt_remotes(e.get('remotes'))} | {e['description']} |"
         for e in sorted(entries, key=lambda e: e["key"])
     )
     content = (
         f"# Dev Projects Index — {hostname}\n\n"
         f"Scanned: {now}  |  Projects: {len(entries)}\n\n"
-        f"| Project Key | Path | Main | Updated | Description |\n"
-        f"|-------------|------|:----:|:-------:|-------------|\n"
+        f"| Project Key | Path | Main | Updated | Remote | Description |\n"
+        f"|-------------|------|:----:|:-------:|--------|-------------|\n"
         f"{rows}\n"
     )
     write_text(pc_root / "index.md", content)
@@ -644,6 +761,17 @@ def write_merged_index(data_root: Path) -> int:
         env_rows += [f"| {pc['hostname']} | {checked} | {' | '.join(r)} |"
                      for r in env_summary_rows(pc["env"])]
     env_rows_str = "\n".join(env_rows)
+    crypto_rows = []
+    for pc in pc_data:
+        x = (pc["env"] or {}).get("crypto")
+        remotes = remote_counts(pc["entries"]) or "未点検"
+        if not x:
+            crypto_rows.append(f"| {pc['hostname']} | 未点検 | - | - | - | - | {remotes} |")
+            continue
+        checked = pc["env"]["checked_at"][:16].replace("T", " ")
+        crypto_rows.append(f"| {pc['hostname']} | {checked} | {x['openssh']} | {x['openssl']} "
+                           f"| {fmt_pq_kex(x['pq_kex'])} | {fmt_ssh_keys(x['ssh_keys'])} | {remotes} |")
+    crypto_rows_str = "\n".join(crypto_rows)
     content = (
         f"# Dev Projects Index (All PCs)\n\n"
         f"Last merged: {now}\n"
@@ -652,6 +780,10 @@ def write_merged_index(data_root: Path) -> int:
         f"| PC | 点検日時 | 区分 | OS | 最終更新 | 更新待ち |\n"
         f"|----|----------|------|----|----------|----------|\n"
         f"{env_rows_str}\n\n"
+        f"## 暗号（SSH 鍵・OpenSSH / OpenSSL）\n\n"
+        f"| PC | 点検日時 | OpenSSH | OpenSSL | SSH の量子耐性の鍵交換 | SSH 鍵 | git リモート（プロジェクト数） |\n"
+        f"|----|----------|---------|---------|------------------------|--------|-------------------------------|\n"
+        f"{crypto_rows_str}\n\n"
         f"## サマリ\n\n"
         f"| 区分 | 件数 |\n"
         f"|------|-----:|\n"
@@ -761,11 +893,16 @@ def main():
     unique = write_merged_index(data_root)
 
     print(f"Scanned {len(entries)} projects [{hostname}] → data/ (merged: {unique} unique)")
+    print(f"  git リモート: {remote_counts(entries) or '-'}（一覧は data/pc-data/{hostname}/index.md の Remote 列）")
     if (pc_root / "env.json").exists():
         env = json.loads((pc_root / "env.json").read_text(encoding="utf-8"))
         print(f"\nPC環境 [{hostname}]（点検: {env['checked_at'][:16].replace('T', ' ')}）")
         for kind, os_name, last, pending in env_summary_rows(env):
             print(f"  {kind}: {os_name} / 最終更新 {last} / 更新待ち {pending}")
+        if "crypto" in env:
+            x = env["crypto"]
+            print(f"  暗号: {x['openssh']} / {x['openssl']} / 量子耐性の鍵交換 {fmt_pq_kex(x['pq_kex'])}")
+            print(f"  SSH 鍵: {fmt_ssh_keys(x['ssh_keys'])}")
 
 
 if __name__ == "__main__":
