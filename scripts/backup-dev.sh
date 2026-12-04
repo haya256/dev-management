@@ -142,6 +142,30 @@ start_log() {
   ' EXIT
 }
 
+# rsync のエラー出力から、スキップした対象を「シンボリックリンク」と「その他」に分けて表示する
+#   $1: rsync のエラー出力のファイル  $2: 保存先（表示ではこれを省いて ~/dev からのパスにする）
+print_rsync_skipped() {
+  local line links=() others=()
+  while IFS= read -r line; do
+    case "$line" in
+      ""|"rsync error:"*|"rsync warning:"*) continue ;;  # 最後のまとめの行は省く
+    esac
+    if [[ $line =~ symlink\ \"(.*)\"\ -\>\ \"(.*)\"\ failed: ]]; then
+      links+=("${BASH_REMATCH[1]#"$2"/} -> ${BASH_REMATCH[2]}")
+    else
+      others+=("$line")
+    fi
+  done < "$1"
+  if [ "${#links[@]}" -gt 0 ]; then
+    echo "  シンボリックリンク（Windows のドライブには作れないため飛ばした。想定内）: ${#links[@]} 件"
+    printf '    %s\n' "${links[@]}"
+  fi
+  if [ "${#others[@]}" -gt 0 ]; then
+    echo "  その他（ふつうのファイルがコピーできていない可能性あり。要確認）: ${#others[@]} 件"
+    printf '    %s\n' "${others[@]}"
+  fi
+}
+
 if [ "$MODE" = "tar" ]; then
   start_log
   out="$DEST/dev-$(date +%Y%m%d-%H%M).tar.gz"
@@ -180,15 +204,23 @@ elif [ "$MODE" = "rsync" ]; then
   # Windows ドライブ (/mnt/*) へのコピーではシンボリックリンクが作れず rc=23 になるのが普通なので、
   # 23 (一部転送失敗) と 24 (転送中にファイルが消えた) は警告扱いにして続行
   # --exclude=/.dev-backup は、目印ファイルを --delete で消されないようにするため
+  # rsync のエラー出力は $err_file に残し、終わってからスキップした対象を一覧で表示する
+  err_file="$REPO_DIR/logs/backup-rsync-errors.txt"
+  mkdir -p "$(dirname "$err_file")"
+  rc=0
   rsync -a --delete --info=progress2 --no-perms --no-owner --no-group --modify-window=2 \
-        --exclude=/.dev-backup ${rsync_path_args[@]+"${rsync_path_args[@]}"} "${args[@]}" "$SRC/" "$target_dir/" || {
-    rc=$?
-    case "$rc" in
-      23|24) result="警告(rsync rc=$rc)"
-             echo "警告: rsync が一部ファイルをスキップしました (rc=$rc、シンボリックリンク等)" ;;
-      *)     exit "$rc" ;;
-    esac
-  }
+        --exclude=/.dev-backup ${rsync_path_args[@]+"${rsync_path_args[@]}"} "${args[@]}" "$SRC/" "$target_dir/" \
+        2>"$err_file" || rc=$?
+  case "$rc" in
+    0)     ;;
+    23|24) result="警告(rsync rc=$rc)"
+           echo
+           echo "警告: rsync が一部ファイルをスキップしました (rc=$rc)"
+           print_rsync_skipped "$err_file" "$target_dir"
+           echo "  (rsync のエラー出力そのものは $err_file にあります)" ;;
+    *)     cat "$err_file" >&2
+           exit "$rc" ;;
+  esac
   echo
   echo "== 結果 =="
   du -sh "$target_dir" 2>/dev/null || true
